@@ -288,9 +288,9 @@ class BlueskyPostBot:
         pds_url=os.environ.get("ATP_PDS_HOST") or "https://bsky.social"
         handle=os.environ.get("ATP_AUTH_HANDLE")
         password=os.environ.get("ATP_AUTH_PASSWORD")
-        if len(handle) <= 0 or len(password) <= 0:
-            print(f"Need handle and password")
-            return 
+        if not handle or not password:
+            print("Need handle and password. Set ATP_AUTH_HANDLE and ATP_AUTH_PASSWORD.", file=sys.stderr)
+            sys.exit(1)
 
         session = self.bsky_login_session(pds_url, handle, password)
 
