@@ -24,16 +24,20 @@ title:str = ""
 episode:int = 0
 podcasturl:str = ""
 useragent:str = "MostlySecurityBot/1.0 (https://mostlysecurity.com/; podcast@mostlysecurity.com)"
+timeout = (5, 30)  # (connect, read) seconds, used for every HTTP request
 
 
 class BlueskyPostBot:
     def __init__(self, configfile):
         self.configfile = configfile
+        self.http = requests.Session()
+        self.http.headers["User-Agent"] = useragent
 
     def bsky_login_session(self, pds_url: str, handle: str, password: str) -> Dict:
-        resp = requests.post(
+        resp = self.http.post(
             pds_url + "/xrpc/com.atproto.server.createSession",
             json={"identifier": handle, "password": password},
+            timeout=timeout,
         )
         resp.raise_for_status()
         return resp.json()
@@ -80,12 +84,13 @@ class BlueskyPostBot:
         """
         facets = []
         for m in self.parse_mentions(text):
-            resp = requests.get(
+            resp = self.http.get(
                 pds_url + "/xrpc/com.atproto.identity.resolveHandle",
                 params={"handle": m["handle"]},
+                timeout=timeout,
             )
             # if handle couldn't be resolved, just skip it! will be text in the post
-            if resp.status_code == 400:
+            if not resp.ok:
                 continue
             did = resp.json()["did"]
             facets.append(
@@ -135,9 +140,10 @@ class BlueskyPostBot:
 
     def get_reply_refs(self, pds_url: str, parent_uri: str) -> Dict:
         uri_parts = self.parse_uri(parent_uri)
-        resp = requests.get(
+        resp = self.http.get(
             pds_url + "/xrpc/com.atproto.repo.getRecord",
             params=uri_parts,
+            timeout=timeout,
         )
         resp.raise_for_status()
         parent = resp.json()
@@ -146,13 +152,14 @@ class BlueskyPostBot:
         if parent_reply is not None:
             root_uri = parent_reply["root"]["uri"]
             root_repo, root_collection, root_rkey = root_uri.split("/")[2:5]
-            resp = requests.get(
+            resp = self.http.get(
                 pds_url + "/xrpc/com.atproto.repo.getRecord",
                 params={
                     "repo": root_repo,
                     "collection": root_collection,
                     "rkey": root_rkey,
                 },
+                timeout=timeout,
             )
             resp.raise_for_status()
             root = resp.json()
@@ -180,13 +187,14 @@ class BlueskyPostBot:
             mimetype = "image/webp"
 
         # WARNING: a non-naive implementation would strip EXIF metadata from JPEG files here by default
-        resp = requests.post(
+        resp = self.http.post(
             pds_url + "/xrpc/com.atproto.repo.uploadBlob",
             headers={
                 "Content-Type": mimetype,
                 "Authorization": "Bearer " + access_token,
             },
             data=img_bytes,
+            timeout=timeout,
         )
         resp.raise_for_status()
         return resp.json()["blob"]
@@ -219,8 +227,7 @@ class BlueskyPostBot:
         }
 
         # fetch the HTML
-        headers = {"User-Agent": useragent}
-        resp = requests.get(url, headers=headers)
+        resp = self.http.get(url, timeout=timeout)
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -237,7 +244,7 @@ class BlueskyPostBot:
             img_url = image_tag["content"]
             if "://" not in img_url:
                 img_url = url + img_url
-            resp = requests.get(img_url, headers=headers)
+            resp = self.http.get(img_url, timeout=timeout)
             resp.raise_for_status()
             card["thumb"] = self.upload_file(pds_url, access_token, img_url, resp.content)
 
@@ -249,11 +256,11 @@ class BlueskyPostBot:
 
     def get_embed_ref(self, pds_url: str, ref_uri: str) -> Dict:
         uri_parts = self.parse_uri(ref_uri)
-        resp = requests.get(
+        resp = self.http.get(
             pds_url + "/xrpc/com.atproto.repo.getRecord",
             params=uri_parts,
+            timeout=timeout,
         )
-        print(resp.json())
         resp.raise_for_status()
         record = resp.json()
 
@@ -330,26 +337,28 @@ class BlueskyPostBot:
         print("creating post:", file=sys.stderr)
         print(json.dumps(post, indent=2), file=sys.stderr)
 
-        resp = requests.post(
+        resp = self.http.post(
             pds_url + "/xrpc/com.atproto.repo.createRecord",
-            headers={"Authorization": "Bearer " + session["accessJwt"], 'User-Agent': useragent},
+            headers={"Authorization": "Bearer " + session["accessJwt"]},
             json={
                 "repo": session["did"],
                 "collection": "app.bsky.feed.post",
                 "record": post,
             },
+            timeout=timeout,
         )
 
-        if resp.status_code != 200:
-            print(f"createRecord response {resp.status_code}:", file=sys.stderr)
-            print(json.dumps(resp.json(), indent=2))
-            # resp.raise_for_status()
-            print("Trying again without images")
-            self.create_post(text, link, useimage=False)
-        else:
-            print("createRecord response:", file=sys.stderr)
-            print(json.dumps(resp.json(), indent=2))
+        if not resp.ok:
+            print(f"createRecord response {resp.status_code}: {resp.text}", file=sys.stderr)
+            # retry once with a plain link; a second failure is an error
+            if link and useimage:
+                print("Trying again without images", file=sys.stderr)
+                self.create_post(text, link, useimage=False)
+                return
             resp.raise_for_status()
+
+        print("createRecord response:", file=sys.stderr)
+        print(json.dumps(resp.json(), indent=2))
 
 # def parseCommandLine_old():
 #     parser = ArgParser(description="bsky.app post upload example script")
@@ -478,7 +487,8 @@ def main():
             postToBsky(bskybot, post_title, podcasturl)
 
     except Exception as e:
-        print(e)
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

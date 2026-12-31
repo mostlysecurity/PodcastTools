@@ -1,8 +1,7 @@
 # This requirements file lists all third-party dependencies for this project.
 #
 # Run 'pip install -r requirements.txt' to install these dependencies
-mutagen>=1.41.1
-typing
-requests
-bs4
-python-dotenv
+mutagen>=1.47,<2
+requests>=2.32,<3
+beautifulsoup4>=4.12,<5
+python-dotenv>=1.0,<2
