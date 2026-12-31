@@ -5,12 +5,17 @@
 
 import os
 import sys
+import ipaddress
 import json
 import re
 from argparse import ArgumentParser as ArgParser
 from typing import Dict, List
 from datetime import datetime, timezone
+from urllib.parse import urljoin
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -25,6 +30,64 @@ episode:int = 0
 podcasturl:str = ""
 useragent:str = "MostlySecurityBot/1.0 (https://mostlysecurity.com/; podcast@mostlysecurity.com)"
 timeout = (5, 30)  # (connect, read) seconds, used for every HTTP request
+max_image_bytes = 1000000  # limit from the Bluesky embed lexicons
+
+
+def is_public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%")[0])
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_global
+
+
+class PublicOnlyMixin:
+    """Refuses non-public peers once connected, before any request is sent.
+
+    Checking the live socket covers redirects and DNS rebinding too.
+    """
+    def _new_conn(self):
+        sock = super()._new_conn()
+        address = sock.getpeername()[0]
+        if not is_public_address(address):
+            sock.close()
+            raise ValueError(f"refusing to fetch from non-public address {address} ({self.host})")
+        return sock
+
+
+class PublicHTTPConnection(PublicOnlyMixin, HTTPConnection):
+    pass
+
+
+class PublicHTTPSConnection(PublicOnlyMixin, HTTPSConnection):
+    pass
+
+
+class PublicHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = PublicHTTPConnection
+
+
+class PublicHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = PublicHTTPSConnection
+
+
+class PublicOnlyAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": PublicHTTPConnectionPool,
+            "https": PublicHTTPSConnectionPool,
+        }
+
+
+def image_mimetype(data: bytes):
+    """Returns the image type based on the content, or None if it isn't a supported image"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 class BlueskyPostBot:
@@ -32,6 +95,12 @@ class BlueskyPostBot:
         self.configfile = configfile
         self.http = requests.Session()
         self.http.headers["User-Agent"] = useragent
+        # for pages and images we don't control: public addresses only
+        self.web = requests.Session()
+        self.web.headers["User-Agent"] = useragent
+        self.web.trust_env = False  # a proxy would bypass the address check
+        self.web.mount("http://", PublicOnlyAdapter())
+        self.web.mount("https://", PublicOnlyAdapter())
 
     def bsky_login_session(self, pds_url: str, handle: str, password: str) -> Dict:
         resp = self.http.post(
@@ -176,15 +245,8 @@ class BlueskyPostBot:
         }
 
 
-    def upload_file(self, pds_url, access_token, filename, img_bytes) -> Dict:
-        suffix = filename.split(".")[-1].lower()
-        mimetype = "application/octet-stream"
-        if suffix in ["png"]:
-            mimetype = "image/png"
-        elif suffix in ["jpeg", "jpg"]:
-            mimetype = "image/jpeg"
-        elif suffix in ["webp"]:
-            mimetype = "image/webp"
+    def upload_file(self, pds_url, access_token, img_bytes) -> Dict:
+        mimetype = image_mimetype(img_bytes) or "application/octet-stream"
 
         # WARNING: a non-naive implementation would strip EXIF metadata from JPEG files here by default
         resp = self.http.post(
@@ -206,16 +268,29 @@ class BlueskyPostBot:
             with open(ip, "rb") as f:
                 img_bytes = f.read()
             # this size limit specified in the app.bsky.embed.images lexicon
-            if len(img_bytes) > 1000000:
+            if len(img_bytes) > max_image_bytes:
                 raise Exception(
-                    f"image file size too large. 1000000 bytes maximum, got: {len(img_bytes)}"
+                    f"image file size too large. {max_image_bytes} bytes maximum, got: {len(img_bytes)}"
                 )
-            blob = self.upload_file(pds_url, access_token, ip, img_bytes)
+            blob = self.upload_file(pds_url, access_token, img_bytes)
             images.append({"alt": alt_text or "", "image": blob})
         return {
             "$type": "app.bsky.embed.images",
             "images": images,
         }
+
+
+    def fetch_image(self, url: str) -> bytes:
+        with self.web.get(url, timeout=timeout, stream=True) as resp:
+            resp.raise_for_status()
+            data = b""
+            for chunk in resp.iter_content(65536):
+                data += chunk
+                if len(data) > max_image_bytes:
+                    raise ValueError(f"image is larger than {max_image_bytes} bytes")
+        if not image_mimetype(data):
+            raise ValueError("not a supported image")
+        return data
 
 
     def fetch_embed_url_card(self, pds_url: str, access_token: str, url: str) -> Dict:
@@ -227,7 +302,7 @@ class BlueskyPostBot:
         }
 
         # fetch the HTML
-        resp = self.http.get(url, timeout=timeout)
+        resp = self.web.get(url, timeout=timeout)
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -241,12 +316,13 @@ class BlueskyPostBot:
 
         image_tag = soup.find("meta", property="og:image")
         if image_tag:
-            img_url = image_tag["content"]
-            if "://" not in img_url:
-                img_url = url + img_url
-            resp = self.http.get(img_url, timeout=timeout)
-            resp.raise_for_status()
-            card["thumb"] = self.upload_file(pds_url, access_token, img_url, resp.content)
+            img_url = urljoin(resp.url, image_tag["content"])
+            try:
+                img_bytes = self.fetch_image(img_url)
+            except (requests.RequestException, ValueError) as e:
+                print(f"skipping preview image {img_url}: {e}", file=sys.stderr)
+            else:
+                card["thumb"] = self.upload_file(pds_url, access_token, img_bytes)
 
         return {
             "$type": "app.bsky.embed.external",
