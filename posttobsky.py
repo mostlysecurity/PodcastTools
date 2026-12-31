@@ -304,7 +304,9 @@ class BlueskyPostBot:
         # fetch the HTML
         resp = self.web.get(url, timeout=timeout)
         resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        # resp.text assumes ISO-8859-1 when the server names no charset, so let bs4 detect it
+        declared = "charset" in resp.headers.get("Content-Type", "").lower()
+        soup = BeautifulSoup(resp.content, "html.parser", from_encoding=resp.encoding if declared else None)
 
         title_tag = soup.find("meta", property="og:title")
         if title_tag:
